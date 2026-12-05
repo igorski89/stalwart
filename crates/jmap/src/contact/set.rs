@@ -12,16 +12,20 @@ use crate::api::pending_creates::PendingCreates;
 use crate::blob::embedded::EmbeddedExport;
 use crate::changes::state::JmapCacheState;
 use crate::contact::{CreatedUids, assert_is_unique_uid};
+use crate::generate_uid;
 use calcard::jscontact::{
     JSCONTACT_VERSION, JSContact, JSContactProperty, JSContactType, JSContactValue,
 };
 use common::{
     DavName, GroupwareResources, Server,
     auth::AccessToken,
-    storage::quota::{DiskQuotaBudget, ObjectQuotaUsage},
+    storage::{
+        create_lock::CreateLock,
+        quota::{DiskQuotaBudget, ObjectQuotaUsage},
+    },
 };
 use groupware::{
-    DestroyArchive, SizeWriter,
+    DestroyArchive, Disposal, SizeWriter,
     cache::GroupwareCache,
     contact::{ContactCard, ContactCardContent},
 };
@@ -59,6 +63,15 @@ pub trait ContactCardSet: Sync + Send {
         using: CapabilityIds,
     ) -> impl Future<Output = trc::Result<SetResponse<contact::ContactCard>>> + Send;
 
+    fn apply_contact_card_set(
+        &self,
+        request: SetRequest<'_, contact::ContactCard>,
+        access_token: &AccessToken,
+        session: &HttpSessionData,
+        using: CapabilityIds,
+        uids_locked: bool,
+    ) -> impl Future<Output = trc::Result<SetResponse<contact::ContactCard>>> + Send;
+
     #[allow(clippy::too_many_arguments)]
     fn create_contact_card(
         &self,
@@ -79,22 +92,69 @@ pub trait ContactCardSet: Sync + Send {
 impl ContactCardSet for Server {
     async fn contact_card_set(
         &self,
+        request: SetRequest<'_, contact::ContactCard>,
+        access_token: &AccessToken,
+        session: &HttpSessionData,
+        using: CapabilityIds,
+    ) -> trc::Result<SetResponse<contact::ContactCard>> {
+        let account_id = request.account_id.document_id();
+        let locks = self
+            .acquire_create_locks(
+                request
+                    .create
+                    .iter()
+                    .flat_map(|create| create.values())
+                    .chain(request.update.iter().flat_map(|update| update.values()))
+                    .filter_map(|object| {
+                        match object.as_object_and_get(&Key::Property(JSContactProperty::Uid)) {
+                            Some(Value::Str(uid)) => {
+                                Some(CreateLock::uid(account_id, Collection::ContactCard, uid))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect(),
+            )
+            .await?;
+        if locks.is_empty() {
+            return self
+                .apply_contact_card_set(request, access_token, session, using, false)
+                .await;
+        }
+        let result = self
+            .apply_contact_card_set(request, access_token, session, using, true)
+            .await;
+        self.release_create_locks(locks).await;
+        result
+    }
+
+    async fn apply_contact_card_set(
+        &self,
         mut request: SetRequest<'_, contact::ContactCard>,
         access_token: &AccessToken,
         _session: &HttpSessionData,
         using: CapabilityIds,
+        uids_locked: bool,
     ) -> trc::Result<SetResponse<contact::ContactCard>> {
         let account_id = request.account_id.document_id();
         let metadata = ObjectMetadata::new(self, access_token, using, MetadataType::ContactCard);
         let sampled = metadata.viewer_change_id(self, account_id).await?;
         let account = self.account(account_id).await.caused_by(trc::location!())?;
-        let cache = self
-            .fetch_groupware_resources(
+        let cache = if uids_locked {
+            self.fetch_locked_groupware_resources(
                 access_token.account_id(),
                 account_id,
                 SyncCollection::AddressBook,
             )
-            .await?;
+            .await?
+        } else {
+            self.fetch_groupware_resources(
+                access_token.account_id(),
+                account_id,
+                SyncCollection::AddressBook,
+            )
+            .await?
+        };
         let mut response = SetResponse::from_request(&request, self.core.jmap.set_max_objects)?
             .with_state(sampled.assert_state(cache.get_state(false), &request.if_in_state)?);
         let mut metadata_writer = MetadataWriter::new(metadata, account_id);
@@ -159,6 +219,22 @@ impl ContactCardSet for Server {
             let omits_version = object
                 .as_object_and_get(&Key::Property(JSContactProperty::Version))
                 .is_none();
+            let generated_uid = match &mut object {
+                Value::Object(properties)
+                    if matches!(
+                        properties.get(&Key::Property(JSContactProperty::Uid)),
+                        None | Some(Value::Null)
+                    ) =>
+                {
+                    let uid = format!("urn:uuid:{}", generate_uid());
+                    properties.insert(
+                        Key::Property(JSContactProperty::Uid),
+                        Value::Str(uid.clone().into()),
+                    );
+                    Some(uid)
+                }
+                _ => None,
+            };
 
             match self
                 .create_contact_card(
@@ -177,8 +253,13 @@ impl ContactCardSet for Server {
                 .await?
             {
                 Ok(document_id) => {
-                    if omits_type || omits_version {
-                        created_server_set.push((id.clone(), omits_type, omits_version));
+                    if omits_type || omits_version || generated_uid.is_some() {
+                        created_server_set.push((
+                            id.clone(),
+                            omits_type,
+                            omits_version,
+                            generated_uid,
+                        ));
                     }
                     created_slots.push(id, document_id);
                 }
@@ -571,6 +652,7 @@ impl ContactCardSet for Server {
                     document_id,
                     None,
                     &cleanup,
+                    Disposal::Archive,
                     &mut batch,
                 )
                 .await
@@ -599,7 +681,7 @@ impl ContactCardSet for Server {
             };
 
             created_slots.resolve(&mut response, &assigned_ids);
-            for (create_id, omits_type, omits_version) in created_server_set {
+            for (create_id, omits_type, omits_version, generated_uid) in created_server_set {
                 response.add_created_properties(
                     &create_id,
                     [
@@ -611,6 +693,7 @@ impl ContactCardSet for Server {
                             JSContactProperty::Version,
                             Value::Str(JSCONTACT_VERSION.into()),
                         )),
+                        generated_uid.map(|uid| (JSContactProperty::Uid, Value::Str(uid.into()))),
                     ]
                     .into_iter()
                     .flatten(),

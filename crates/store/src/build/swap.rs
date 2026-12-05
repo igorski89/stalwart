@@ -5,35 +5,55 @@
  */
 
 use crate::{BlobStore, CacheSwapStore, InMemoryStore, registry::bootstrap::Bootstrap};
+#[cfg(feature = "foundation")]
+use registry::schema::prelude::ObjectType;
 use registry::schema::structs;
 
 const NO_FILESYSTEM: &str = "The filesystem blob store cannot back the cache swap tier because \
                              it skips writes whose length is unchanged, which silently discards \
                              a snapshot after a flag change. Configure the local file cache swap \
                              backend instead";
+// SPDX-SnippetBegin
+// SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+// SPDX-License-Identifier: LicenseRef-SEL
+#[cfg(feature = "enterprise")]
+const NO_MIRRORED: &str = "The mirrored blob store cannot back the cache swap tier because its \
+                           sides can briefly hold different snapshots under the same key. \
+                           Configure a dedicated cache swap backend instead";
+// SPDX-SnippetEnd
 const NO_CHUNKED_KEYS: &str = "The default cache swap store requires a Stalwart Keep or Redis \
                                in-memory backend, or a sharded store with Redis as every shard";
 
 #[allow(unreachable_patterns)]
 impl BlobStore {
+    #[cfg_attr(not(feature = "foundation"), allow(unused_variables))]
     pub async fn build_cache_swap(
-        _bp: &mut Bootstrap,
+        bp: &mut Bootstrap,
         config: structs::BlobSwapStore,
         configured: &BlobStore,
     ) -> Result<Self, String> {
         match config {
             structs::BlobSwapStore::Default => {
-                if matches!(configured, BlobStore::Fs(_)) {
-                    Err(NO_FILESYSTEM.to_string())
-                } else {
-                    Ok(configured.clone())
+                match configured {
+                    BlobStore::Fs(_) => Err(NO_FILESYSTEM.to_string()),
+                    // SPDX-SnippetBegin
+                    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                    // SPDX-License-Identifier: LicenseRef-SEL
+                    #[cfg(feature = "enterprise")]
+                    BlobStore::Mirrored(_) => Err(NO_MIRRORED.to_string()),
+                    // SPDX-SnippetEnd
+                    _ => Ok(configured.clone()),
                 }
             }
             #[cfg(feature = "foundation")]
             structs::BlobSwapStore::FoundationDb(store) => {
-                crate::backend::foundationdb::FdbStore::open(store)
-                    .await
-                    .map(BlobStore::Store)
+                crate::backend::foundationdb::FdbStore::open_shared(
+                    store,
+                    bp,
+                    ObjectType::Cache.singleton(),
+                )
+                .await
+                .map(BlobStore::Store)
             }
             #[cfg(feature = "postgres")]
             structs::BlobSwapStore::PostgreSql(store) => {

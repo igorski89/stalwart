@@ -27,7 +27,6 @@ use compact_str::ToCompactString;
 use deadpool_postgres::{Config, Manager, ManagerConfig, PoolConfig, RecyclingMethod, Runtime};
 use std::time::Duration;
 use tokio_postgres::NoTls;
-use utils::tls::rustls_client_config;
 
 impl PostgresStore {
     pub async fn open(config: structs::PostgreSqlStore) -> Result<Store, String> {
@@ -46,20 +45,28 @@ impl PostgresStore {
                 PostgreSqlRecyclingMethod::Clean => RecyclingMethod::Clean,
             },
         });
-        cfg.pool = PoolConfig::new(
+        let response_timeout = config.response_timeout.map(|t| t.into_inner());
+        let mut pool = PoolConfig::new(
             config
                 .pool_max_connections
                 .map_or_else(backend::default_pool_max_connections, |max| max as usize),
-        )
-        .into();
+        );
+        pool.timeouts.wait = response_timeout;
+        cfg.pool = pool.into();
 
-        let response_timeout = config.response_timeout.map(|t| t.into_inner());
-        let primary_pool = create_pool(
-            &cfg,
-            config.use_tls,
-            config.allow_invalid_certs,
-            response_timeout,
-        )?;
+        let tls = if config.use_tls {
+            Some(
+                config
+                    .tls_settings
+                    .material()
+                    .await?
+                    .client_config(config.allow_invalid_certs)
+                    .map(MakeRustlsConnect::new)?,
+            )
+        } else {
+            None
+        };
+        let primary_pool = create_pool(&cfg, tls.clone(), response_timeout)?;
         let ts_configs = discover_ts_configs(&primary_pool).await;
         let sql = Arc::new(SqlStatements::new());
 
@@ -78,12 +85,7 @@ impl PostgresStore {
             cfg.port = (replica.port as u16).into();
             cfg.options = replica.options;
             replicas.push(Store::PostgreSQL(Arc::new(PostgresStore {
-                conn_pool: create_pool(
-                    &cfg,
-                    config.use_tls,
-                    config.allow_invalid_certs,
-                    response_timeout,
-                )?,
+                conn_pool: create_pool(&cfg, tls.clone(), response_timeout)?,
                 ts_configs: ts_configs.clone(),
                 sql: sql.clone(),
             })));
@@ -182,26 +184,48 @@ async fn create_search_tables<T: SearchableField + PsqlSearchField + 'static>(
 
     conn.execute(&query, &[]).await.map_err(into_error)?;
 
-    // Create indexes
+    let existing = conn
+        .query(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1",
+            &[&table_name],
+        )
+        .await
+        .map_err(into_error)?;
+    let is_missing = |name: &str| {
+        !existing.iter().any(|row| {
+            row.try_get::<_, &str>(0)
+                .is_ok_and(|indexname| indexname == name)
+        })
+    };
+
     for field in T::all_fields() {
+        let column_name = field.column();
         if field.is_text() || field.is_json() {
-            let column_name = field.column();
-            let create_index_query = format!(
-                "CREATE INDEX IF NOT EXISTS gin_{table_name}_{column_name} ON {table_name} USING GIN({column_name})",
-            );
-            conn.execute(&create_index_query, &[])
+            let index_name = format!("gin_{table_name}_{column_name}");
+            if is_missing(&index_name) {
+                conn.execute(
+                    &format!(
+                        "CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} USING GIN({column_name})"
+                    ),
+                    &[],
+                )
                 .await
                 .map_err(into_error)?;
+            }
         }
 
         if field.is_indexed() {
-            let column_name = field.column();
-            let create_index_query = format!(
-                "CREATE INDEX IF NOT EXISTS idx_{table_name}_{column_name} ON {table_name}({column_name})",
-            );
-            conn.execute(&create_index_query, &[])
+            let index_name = format!("idx_{table_name}_{column_name}");
+            if is_missing(&index_name) {
+                conn.execute(
+                    &format!(
+                        "CREATE INDEX IF NOT EXISTS {index_name} ON {table_name}({column_name})"
+                    ),
+                    &[],
+                )
                 .await
                 .map_err(into_error)?;
+            }
         }
     }
 
@@ -210,8 +234,7 @@ async fn create_search_tables<T: SearchableField + PsqlSearchField + 'static>(
 
 fn create_pool(
     cfg: &Config,
-    use_tls: bool,
-    allow_invalid_certs: bool,
+    tls: Option<MakeRustlsConnect>,
     response_timeout: Option<Duration>,
 ) -> Result<PgPool, String> {
     let pg_config = cfg
@@ -219,9 +242,7 @@ fn create_pool(
         .map_err(|e| format!("Failed to create connection pool: {e}"))?;
     let connect = PgConnect {
         config: pg_config.clone(),
-        tls: use_tls
-            .then(|| rustls_client_config(allow_invalid_certs).map(MakeRustlsConnect::new))
-            .transpose()?,
+        tls,
         connect_timeout: cfg.connect_timeout,
         response_timeout,
         unresponsive: Default::default(),

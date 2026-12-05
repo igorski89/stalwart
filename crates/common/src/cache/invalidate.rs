@@ -8,13 +8,13 @@ use crate::{
     Inner, Server,
     auth::{EmailAddressRef, EmailCache},
     gateway::resolver::KeyCacheKey,
-    ipc::{BroadcastEvent, CacheInvalidation, PushNotification},
+    ipc::{BroadcastEvent, CacheInvalidation, PushEvent, PushNotification},
 };
 use ahash::AHashSet;
 use registry::{
     schema::{
         prelude::{Object, ObjectInner, ObjectType, Property},
-        structs::{Account, Credential, EmailAlias},
+        structs::{Account, Credential, DnsManagement, EmailAlias},
     },
     types::{id::ObjectId, list::List},
 };
@@ -193,6 +193,49 @@ impl CacheInvalidationBuilder {
                 }
             }
 
+            (ObjectInner::Account(current), ObjectInner::Account(new))
+                if let (Account::Resource(current), Account::Resource(new)) =
+                    (current.as_ref(), new.as_ref()) =>
+            {
+                let was_renamed =
+                    (current.name != new.name) || (current.domain_id != new.domain_id);
+                // SPDX-SnippetBegin
+                // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+                // SPDX-License-Identifier: LicenseRef-SEL
+                #[cfg(feature = "enterprise")]
+                let tenant_changed = current.member_tenant_id != new.member_tenant_id;
+                // SPDX-SnippetEnd
+                #[cfg(not(feature = "enterprise"))]
+                let tenant_changed = false;
+                let aliases_changed = current.aliases != new.aliases;
+
+                if was_renamed
+                    || aliases_changed
+                    || tenant_changed
+                    || current.kind != new.kind
+                    || current.quotas != new.quotas
+                    || current.locale != new.locale
+                    || current.description != new.description
+                {
+                    self.invalidate(CacheInvalidation::Account(id));
+                }
+
+                if was_renamed || aliases_changed {
+                    self.invalidate_negative_email(&new_object.inner);
+                }
+
+                if tenant_changed
+                    || current.roles != new.roles
+                    || current.permissions != new.permissions
+                {
+                    self.invalidate(CacheInvalidation::AccessToken(id));
+                }
+
+                if was_renamed {
+                    self.invalidate(CacheInvalidation::GroupwareResources(id));
+                }
+            }
+
             (ObjectInner::Domain(current), ObjectInner::Domain(new)) => {
                 // SPDX-SnippetBegin
                 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -210,6 +253,10 @@ impl CacheInvalidationBuilder {
                     || (current.catch_all_address != new.catch_all_address)
                     || (current.sub_addressing != new.sub_addressing)
                     || (current.allow_relaying != new.allow_relaying)
+                    || (current.dns_management.allows_subdomain_signing()
+                        != new.dns_management.allows_subdomain_signing())
+                    || (matches!(current.dns_management, DnsManagement::Automatic(_))
+                        != matches!(new.dns_management, DnsManagement::Automatic(_)))
                     || (current.enable != new.enable)
                 {
                     self.invalidate(CacheInvalidation::Domain(id));
@@ -383,6 +430,7 @@ impl CacheInvalidationBuilder {
             ObjectInner::Account(account) => match account.as_ref() {
                 Account::User(account) => (&account.name, account.domain_id, &account.aliases),
                 Account::Group(account) => (&account.name, account.domain_id, &account.aliases),
+                Account::Resource(account) => (&account.name, account.domain_id, &account.aliases),
             },
             ObjectInner::MailingList(list) => (&list.name, list.domain_id, &list.aliases),
             _ => return,
@@ -410,7 +458,7 @@ impl CacheInvalidationBuilder {
         current: &List<Credential>,
         new: &List<Credential>,
     ) {
-        if password_secret(current) != password_secret(new)
+        if (password_secret(current) != password_secret(new) || is_passkey_removed(current, new))
             && !self.revoke_oauth_grants.contains(&account_id)
         {
             self.revoke_oauth_grants.push(account_id);
@@ -431,7 +479,7 @@ impl Server {
     ) {
         changes.invalidate(CacheInvalidation::AccessToken(grantee_id));
         let result = match self.try_account(grantee_id).await {
-            Ok(Some(grantee)) if !grantee.is_user_account() => self
+            Ok(Some(grantee)) if grantee.is_group_account() => self
                 .registry()
                 .query::<RoaringBitmap>(
                     RegistryQuery::new(ObjectType::Account)
@@ -591,6 +639,18 @@ impl Server {
         self.inner.cache.lists.clear();
         self.inner.cache.directory_recipients.clear();
         self.inner.data.logos.lock().clear();
+        if self.core.network.roles.push_notifications {
+            let push_tx = self.inner.ipc.push_tx.clone();
+            tokio::spawn(async move {
+                if push_tx.send(PushEvent::AccessChangedAll).await.is_err() {
+                    trc::event!(
+                        Server(trc::ServerEvent::ThreadError),
+                        Details = "Error sending push access change.",
+                        CausedBy = trc::location!()
+                    );
+                }
+            });
+        }
     }
 
     pub fn invalidate_all_local_negative_caches(&self) {
@@ -796,6 +856,24 @@ impl Server {
             });
         }
 
+        if self.core.network.roles.push_notifications && !http_auth_accounts.is_empty() {
+            let account_ids = std::mem::take(&mut http_auth_accounts.0);
+            let push_tx = self.inner.ipc.push_tx.clone();
+            tokio::spawn(async move {
+                if push_tx
+                    .send(PushEvent::AccessChanged { account_ids })
+                    .await
+                    .is_err()
+                {
+                    trc::event!(
+                        Server(trc::ServerEvent::ThreadError),
+                        Details = "Error sending push access change.",
+                        CausedBy = trc::location!()
+                    );
+                }
+            });
+        }
+
         trc::event!(Cache(trc::CacheEvent::Invalidate), Total = changes.len());
     }
 }
@@ -857,6 +935,19 @@ fn password_secret(credentials: &List<Credential>) -> Option<&str> {
         Credential::Password(password) => Some(password.secret.as_str()),
         _ => None,
     })
+}
+
+fn passkey_ids(credentials: &List<Credential>) -> impl Iterator<Item = Id> + '_ {
+    credentials
+        .iter()
+        .filter_map(|credential| match credential {
+            Credential::Passkey(passkey) => Some(passkey.credential_id),
+            _ => None,
+        })
+}
+
+fn is_passkey_removed(current: &List<Credential>, new: &List<Credential>) -> bool {
+    passkey_ids(current).any(|id| !passkey_ids(new).any(|new_id| new_id == id))
 }
 
 #[cfg(all(test, stalwart_tests))]

@@ -12,7 +12,7 @@ use crate::inbound::dkim::{DkimSign, SignedMessage};
 use crate::queue::encrypt::{OutboundEncryption, QueueEncryption};
 use crate::queue::lease::{Attempt, Backoff, FinalWrite, QueueLease};
 use crate::queue::quota::{QuotaReservation, ReleasedQuota};
-use crate::queue::{FROM_DKIM2_SIGNED, MessageWrapper, RCPT_REWRITTEN};
+use crate::queue::{FROM_DKIM2_SIGNED, MessageWrapper, RCPT_NOTIFY_MASK, RCPT_REWRITTEN};
 use ahash::{AHashMap, AHashSet};
 use common::config::smtp::auth::DkimSigners;
 use common::config::smtp::queue::{ArchivedQueueExpiry, QueueName};
@@ -26,6 +26,7 @@ use registry::schema::structs::SpamTrainingSample;
 use registry::types::datetime::UTCDateTime;
 use registry::types::id::ObjectId;
 use registry::types::{EnumImpl, ObjectImpl};
+use smtp_proto::RCPT_NOTIFY_NEVER;
 use std::borrow::Cow;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
@@ -47,7 +48,14 @@ pub const QUEUE_REFRESH: u64 = 5 * 60; // 5 minutes
 pub const DSN_RETRY: u64 = 5 * 60; // 5 minutes
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QueueOutcome {
+pub enum EventLock {
+    Acquired,
+    Held,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueOutcome {
     Queued,
     QuotaExceeded,
     Failed,
@@ -80,7 +88,7 @@ pub trait SmtpSpool: Sync + Send {
         &self,
         queue_id: QueueId,
         queue_name: QueueName,
-    ) -> impl Future<Output = bool> + Send;
+    ) -> impl Future<Output = EventLock> + Send;
 
     fn unlock_event(
         &self,
@@ -149,7 +157,7 @@ impl SmtpSpool for Server {
         }
     }
 
-    async fn try_lock_event(&self, queue_id: QueueId, queue_name: QueueName) -> bool {
+    async fn try_lock_event(&self, queue_id: QueueId, queue_name: QueueName) -> EventLock {
         match self
             .in_memory_store()
             .try_lock(
@@ -159,22 +167,21 @@ impl SmtpSpool for Server {
             )
             .await
         {
-            Ok(result) => {
-                if !result {
-                    trc::event!(
-                        Queue(trc::QueueEvent::Locked),
-                        QueueId = queue_id,
-                        QueueName = queue_name.to_compact_string()
-                    );
-                }
-                result
+            Ok(true) => EventLock::Acquired,
+            Ok(false) => {
+                trc::event!(
+                    Queue(trc::QueueEvent::Locked),
+                    QueueId = queue_id,
+                    QueueName = queue_name.to_compact_string()
+                );
+                EventLock::Held
             }
             Err(err) => {
                 trc::error!(
                     err.details("Failed to lock event.")
                         .caused_by(trc::location!())
                 );
-                false
+                EventLock::Failed
             }
         }
     }
@@ -803,8 +810,15 @@ impl MessageWrapper {
                 }
             }
             Ok(RcptResolution::Expand(addrs)) => {
+                let list: Box<str> = rcpt_lcase.into_boxed_str();
                 for addr in addrs.as_ref() {
                     self.add_expanded_recipient(addr, server).await;
+                    if let Some(recipient) = self.message.recipients.last_mut() {
+                        recipient.flags = (recipient.flags & !RCPT_NOTIFY_MASK)
+                            | RCPT_NOTIFY_NEVER
+                            | RCPT_REWRITTEN;
+                        recipient.orcpt = Some(list.clone());
+                    }
                 }
             }
             Ok(_) => {
