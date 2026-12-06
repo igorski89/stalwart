@@ -22,6 +22,7 @@ endorsed by Stalwart Labs.** For Stalwart itself, use upstream; don't report pro
 
 | Tag | Commit | Notes |
 |---|---|---|
+| `v1.2.3-sgnl.2` | `e89d5e77` | Switching a plain user's login off and back on (see below). Security review (only plain `User` role added after it); CI probe with the login-switch cases; tested on a dev VM through the MCP gateway's suspend/resume (mail login refused, then back); in production since 2026-12-06 |
 | `v1.2.3-sgnl.1` | `190786c2` | Upstream v1.2.3 merged (security fixes of 1.2.1-1.2.3). Our two changes kept as they were; the creation check also lists upstream's new resource accounts (always the full check), and a change of account type keeps upstream's catch-all refusal. Unit tests and probe passed; in production since 2026-12-06 |
 | `v1.1.1-sgnl.2` | `82517c21` | Creating groups with the defaults (see below). Security review; probe passed on an empty server and on a restored copy of production data (the probe's own later additions are in `374191be`); in production since 2026-11-26 |
 | `v1.1.1-sgnl.1` | `106776e8` | Account updates that only change group memberships or quotas. Security review, then a delta review after aliases were removed from the exemption; probe passed on an empty server and on a restored copy of production data; in production since 2026-11-26 |
