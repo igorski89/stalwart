@@ -198,6 +198,54 @@ def main():
             "permissions": {"@type": "Merge", "disabledPermissions": {},
                             "enabledPermissions": {"impersonate": True}}}), False)
 
+        # Switching a user's login off and back on (suspend/resume): allowed only between Inherit and
+        # exactly Merge{disabled: authenticate}, with nothing else in the same update.
+        off = {"@type": "Merge", "enabledPermissions": {}, "disabledPermissions": {"authenticate": True}}
+        on = {"@type": "Inherit"}
+        switch_password = password()
+        switch_user = admin.create("Account", {
+            "@type": "User", "name": f"probe-switch-{tag}", "domainId": domain_id,
+            **({} if impersonate else {"credentials": {"0": {"@type": "Password", "secret": switch_password}}}),
+        })
+        accounts.append(switch_user)
+
+        def switch_login():
+            if impersonate:
+                return None
+            try:
+                Client(base, f"probe-switch-{tag}@{domain_name}", switch_password)
+                return True
+            except SystemExit:
+                return False
+
+        case("login switch: Inherit -> off together with a description",
+             as_probe.update("Account", switch_user, {"permissions": off, "description": "x"}), False)
+        case("login switch: Inherit -> Merge with authenticate and impersonate disabled",
+             as_probe.update("Account", switch_user, {"permissions": {
+                 "@type": "Merge", "enabledPermissions": {},
+                 "disabledPermissions": {"authenticate": True, "impersonate": True}}}), False)
+        case("login switch: Inherit -> Replace with authenticate disabled",
+             as_probe.update("Account", switch_user, {"permissions": {
+                 "@type": "Replace", "enabledPermissions": {}, "disabledPermissions": {"authenticate": True}}}), False)
+        case("login switch: off (suspend)", as_probe.update("Account", switch_user, {"permissions": off}), True)
+        if not impersonate:
+            case("login switch: the suspended user can't log in", None if switch_login() is False else "login works", True)
+        case("login switch: off -> custom (enable impersonate)",
+             as_probe.update("Account", switch_user, {"permissions": {
+                 "@type": "Merge", "enabledPermissions": {"impersonate": True},
+                 "disabledPermissions": {"authenticate": True}}}), False)
+        case("login switch: off -> on together with a group change",
+             as_probe.update("Account", switch_user, {"permissions": on, "memberGroupIds": {group_a: True}}), False)
+        case("login switch: on (resume)", as_probe.update("Account", switch_user, {"permissions": on}), True)
+        if not impersonate:
+            case("login switch: the resumed user can log in again", None if switch_login() else "login fails", True)
+        stored = admin.get("Account", switch_user)
+        case("login switch: only the permissions changed, and are Inherit again",
+             None if stored.get("permissions", {}).get("@type") == "Inherit" and not stored.get("description")
+             and not stored.get("memberGroupIds") else f"stored {stored.get('permissions')}", True)
+        case("login switch: a group's permissions to off", as_probe.update("Account", group_a, {"permissions": off}),
+             False)
+
         # Creating accounts.
         def create(name, value, expect_allowed, refused_with=("forbidden",)):
             oid, error = as_probe.try_create("Account", value)

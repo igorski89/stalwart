@@ -90,9 +90,16 @@ pub async fn validate_account(
         None
     };
 
+    // Switching a user's login off or back on (see `is_login_switch`) doesn't
+    // require holding every permission of the account, neither before nor
+    // after the change: it can only take the right to log in away or give
+    // back the account's default permissions.
+    let login_switch = matches!(old_account, AccountUpdate::Update(old_account) if is_login_switch(account, old_account));
+
     // Changing only group memberships or quotas doesn't require holding every
     // permission of the account being updated (see `is_directory_update`).
     if let AccountUpdate::Update(old_account) = old_account
+        && !login_switch
         && !is_directory_update(account, old_account)
         && let Err(err) = validate_account_access(server, access_token, old_account).await?
     {
@@ -293,7 +300,7 @@ pub async fn validate_account(
         }
     };
 
-    let mut result = if validate_permissions {
+    let mut result = if validate_permissions && !login_switch {
         Ok(server
             .can_set_permissions(access_token, account)
             .await?
@@ -347,6 +354,32 @@ pub fn is_directory_update(account: &Account, old_account: &Account) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether an update of a user changes nothing but its permissions, and only
+/// between the default ("Inherit") and exactly "Merge" with the one disabled
+/// permission `authenticate` (no enabled permissions): switching the login off
+/// (suspend) or back on (resume). Switching off only removes a right; switching
+/// on can only restore the default permissions, never add any, so the caller
+/// doesn't need to hold the account's permissions. Any other permissions (a
+/// custom Merge or Replace), any other change in the same update, groups and
+/// resources still require them.
+pub fn is_login_switch(account: &Account, old_account: &Account) -> bool {
+    let (Account::User(account), Account::User(old_account)) = (account, old_account) else {
+        return false;
+    };
+    let is_off = |p: &AccountPermissions| {
+        matches!(p, AccountPermissions::Merge(list)
+            if list.enabled_permissions.is_empty()
+                && list.disabled_permissions.len() == 1
+                && list.disabled_permissions.contains(&Permission::Authenticate))
+    };
+    let is_on = |p: &AccountPermissions| matches!(p, AccountPermissions::Inherit);
+    let switch = (is_on(&old_account.permissions) && is_off(&account.permissions))
+        || (is_off(&old_account.permissions) && is_on(&account.permissions));
+    let mut rest = account.clone();
+    rest.permissions = old_account.permissions.clone();
+    switch && rest == *old_account
 }
 
 /// Whether a new group has the default permissions and roles, no aliases and,
@@ -739,7 +772,7 @@ pub async fn apply_resource_delegates(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_directory_update, is_plain_group};
+    use super::{is_directory_update, is_login_switch, is_plain_group};
     use registry::{
         schema::{
             enums::{Permission, StorageQuota},
@@ -940,5 +973,81 @@ mod tests {
             group.external_id = Some("ext".into());
             assert!(!is_plain_group(&group));
         }
+    }
+
+    fn off() -> Permissions {
+        Permissions::Merge(PermissionsList {
+            enabled_permissions: Map::new(vec![]),
+            disabled_permissions: Map::new(vec![Permission::Authenticate]),
+        })
+    }
+
+    fn switch(from: Permissions, change: impl FnOnce(&mut UserAccount)) -> bool {
+        let mut old = user();
+        old.permissions = from;
+        let mut new = old.clone();
+        change(&mut new);
+        is_login_switch(&Account::User(new), &Account::User(old))
+    }
+
+    #[test]
+    fn switching_the_login_off_and_on_is_exempt() {
+        // Suspend: Inherit -> Merge{disabled: authenticate}
+        assert!(switch(Permissions::Inherit, |u| u.permissions = off()));
+        // Resume: exactly that Merge -> Inherit
+        assert!(switch(off(), |u| u.permissions = Permissions::Inherit));
+    }
+
+    #[test]
+    fn other_permission_changes_need_the_full_check() {
+        // No change at all is not a switch (and needs no exemption)
+        assert!(!switch(Permissions::Inherit, |_| {}));
+        assert!(!switch(off(), |_| {}));
+        // Suspended -> custom
+        assert!(!switch(off(), |u| u.permissions = permissions()));
+        // Inherit -> Merge with anything extra
+        assert!(!switch(Permissions::Inherit, |u| {
+            u.permissions = Permissions::Merge(PermissionsList {
+                enabled_permissions: Map::new(vec![Permission::Impersonate]),
+                disabled_permissions: Map::new(vec![Permission::Authenticate]),
+            })
+        }));
+        assert!(!switch(Permissions::Inherit, |u| {
+            u.permissions = Permissions::Merge(PermissionsList {
+                enabled_permissions: Map::new(vec![]),
+                disabled_permissions: Map::new(vec![
+                    Permission::Authenticate,
+                    Permission::Impersonate,
+                ]),
+            })
+        }));
+        // Inherit -> Replace with only authenticate disabled
+        assert!(!switch(Permissions::Inherit, |u| {
+            u.permissions = Permissions::Replace(PermissionsList {
+                enabled_permissions: Map::new(vec![]),
+                disabled_permissions: Map::new(vec![Permission::Authenticate]),
+            })
+        }));
+        // Custom -> Inherit (would give back more than was taken)
+        assert!(!switch(permissions(), |u| u.permissions = Permissions::Inherit));
+        // The switch together with any other property
+        assert!(!switch(Permissions::Inherit, |u| {
+            u.permissions = off();
+            u.roles = UserRoles::User;
+        }));
+        assert!(!switch(off(), |u| {
+            u.permissions = Permissions::Inherit;
+            u.member_group_ids = Map::new(vec![]);
+        }));
+        assert!(!switch(Permissions::Inherit, |u| {
+            u.permissions = off();
+            u.name = "john".into();
+        }));
+        // Groups are never a login switch
+        let mut old = group();
+        old.permissions = Permissions::Inherit;
+        let mut new = old.clone();
+        new.permissions = off();
+        assert!(!is_login_switch(&Account::Group(new), &Account::Group(old)));
     }
 }
