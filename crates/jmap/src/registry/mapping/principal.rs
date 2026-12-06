@@ -19,7 +19,7 @@ use registry::{
         prelude::{MASKED_PASSWORD, ObjectType, Property},
         structs::{
             Account, Credential, GroupAccount, Permissions as AccountPermissions, Role, Roles,
-            Task, TaskDestroyAccount,
+            Task, TaskDestroyAccount, UserRoles,
         },
     },
     types::EnumImpl,
@@ -368,6 +368,11 @@ pub fn is_login_switch(account: &Account, old_account: &Account) -> bool {
     let (Account::User(account), Account::User(old_account)) = (account, old_account) else {
         return false;
     };
+    // Only plain users: suspending an administrator (or a custom role) still
+    // needs the full check, so a narrow caller can't lock the admins out.
+    if !matches!(old_account.roles, UserRoles::User) {
+        return false;
+    }
     let is_off = |p: &AccountPermissions| {
         matches!(p, AccountPermissions::Merge(list)
             if list.enabled_permissions.is_empty()
@@ -984,6 +989,7 @@ mod tests {
 
     fn switch(from: Permissions, change: impl FnOnce(&mut UserAccount)) -> bool {
         let mut old = user();
+        old.roles = UserRoles::User;
         old.permissions = from;
         let mut new = old.clone();
         change(&mut new);
@@ -1033,7 +1039,7 @@ mod tests {
         // The switch together with any other property
         assert!(!switch(Permissions::Inherit, |u| {
             u.permissions = off();
-            u.roles = UserRoles::User;
+            u.roles = UserRoles::Admin;
         }));
         assert!(!switch(off(), |u| {
             u.permissions = Permissions::Inherit;
@@ -1043,6 +1049,14 @@ mod tests {
             u.permissions = off();
             u.name = "john".into();
         }));
+        // Administrators and custom roles are never a login switch
+        for roles in [UserRoles::Admin, UserRoles::Custom(CustomRoles::default())] {
+            let mut old = user();
+            old.roles = roles;
+            let mut new = old.clone();
+            new.permissions = off();
+            assert!(!is_login_switch(&Account::User(new), &Account::User(old)));
+        }
         // Groups are never a login switch
         let mut old = group();
         old.permissions = Permissions::Inherit;

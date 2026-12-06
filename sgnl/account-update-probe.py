@@ -243,6 +243,11 @@ def main():
         case("login switch: only the permissions changed, and are Inherit again",
              None if stored.get("permissions", {}).get("@type") == "Inherit" and not stored.get("description")
              and not stored.get("memberGroupIds") else f"stored {stored.get('permissions')}", True)
+        admin_target = admin.create("Account", {
+            "@type": "User", "name": f"probe-admin-{tag}", "domainId": domain_id, "roles": {"@type": "Admin"}})
+        accounts.append(admin_target)
+        case("login switch: off for an administrator",
+             as_probe.update("Account", admin_target, {"permissions": off}), False)
         case("login switch: a group's permissions to off", as_probe.update("Account", group_a, {"permissions": off}),
              False)
 
