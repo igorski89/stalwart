@@ -4,8 +4,8 @@ A fork of [stalwartlabs/stalwart](https://github.com/stalwartlabs/stalwart) with
 updates and group creation, for a self-hosted deployment managed by an automated directory client. **Not affiliated with or
 endorsed by Stalwart Labs.** For Stalwart itself, use upstream; don't report problems with this fork there.
 
-- Branch `sgnl`, based on upstream tag `v1.1.1` (`3adead91`), with upstream tag `v1.2.3` (`a0b3c630`)
-  merged in on 2026-12-06 (security fixes). Upstream isn't tracked: a new upstream release is merged only
+- Branch `sgnl`, based on upstream tag `v1.1.1` (`3adead91`), with upstream tags `v1.2.3` (`a0b3c630`)
+  merged in on 2026-12-06 (security fixes) and `v1.2.4` (`efe45e29`) on 2026-12-12. Upstream isn't tracked: a new upstream release is merged only
   when needed.
 - CI: `.github/workflows/sgnl-test.yml` runs the unit tests of the change and the probe against a debug
   build of the server. It builds no image and uploads no binary.
@@ -22,6 +22,7 @@ endorsed by Stalwart Labs.** For Stalwart itself, use upstream; don't report pro
 
 | Tag | Commit | Notes |
 |---|---|---|
+| `v1.2.4-sgnl.1` | (this tag) | Upstream v1.2.4 merged without conflicts (more limits on inbound DMARC/TLS report analysis, calendar invitation limits, iOS Mail attachment fix; configuration migration 0 -> 1 at the first start). Our three changes unchanged. Needs WebUI 2.2.0. The default admin role misses 7 new permissions (`sysBrandingGet`, `sysBrandingUpdate`, `sysMessagingGateway*`) on upgraded servers: add them once (upstream: `STALWART_UPDATE_ROLE_PERMISSIONS=true` for one start; it adds exactly these 7 and nothing to the user role, checked on a dev VM). Unit tests and probe passed; on a dev VM the SGNL smoke test passed on 1.2.4, and `v1.2.3-sgnl.2` started and passed it again on the migrated data (going back needs no restore) |
 | `v1.2.3-sgnl.2` | `e89d5e77` | Switching a plain user's login off and back on (see below). Security review (only plain `User` role added after it); CI probe with the login-switch cases; tested on a dev VM through the MCP gateway's suspend/resume (mail login refused, then back); in production since 2026-12-06 |
 | `v1.2.3-sgnl.1` | `190786c2` | Upstream v1.2.3 merged (security fixes of 1.2.1-1.2.3). Our two changes kept as they were; the creation check also lists upstream's new resource accounts (always the full check), and a change of account type keeps upstream's catch-all refusal. Unit tests and probe passed; in production since 2026-12-06 |
 | `v1.1.1-sgnl.2` | `82517c21` | Creating groups with the defaults (see below). Security review; probe passed on an empty server and on a restored copy of production data (the probe's own later additions are in `374191be`); in production since 2026-11-26 |
